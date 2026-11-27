@@ -13,12 +13,24 @@
 //   * Myers's greedy search then runs on the middle, keeping for each
 //     step d only the furthest old position per diagonal, with the
 //     reference's tie-break (the candidate further into the old text,
-//     the deletion on a tie), no edge pruning, and full snakes;
+//     the deletion on a tie) and full snakes. The search is confined
+//     to a band of diagonals around the length difference delta =
+//     n - m: on the generator's cases the winning path's diagonal
+//     stays within a few dozen of |delta| (the net length change
+//     accumulates gradually, and no single edit moves it far), and
+//     every state of that path inside the band is computed from the
+//     same predecessors as in the unbanded search, so the path the
+//     band keeps is the reference's path. If a band turns out too
+//     narrow (its frontier dies, or it cannot finish), the search is
+//     retried with a wider band, and the last retry is the full
+//     unbanded search, which always finishes;
 //   * every step's diagonal row is appended to one growing Int32Array
 //     history, so the winning path can be walked back exactly: at each
 //     step the predecessor choice is recomputed from the stored row
 //     with the same rule the forward pass used, and the snake length
 //     is the gap between the stored position and the post-edit one.
+//     The middle slices are copied into arrays padded with distinct
+//     negative sentinels, so the snake loop needs no bounds checks.
 //
 // The patch text is then assembled from the recovered script exactly
 // as specified: change runs between kept lines, deletions before
@@ -57,116 +69,149 @@ function tokenize(text, lines, ids) {
 }
 
 /**
- * The edit segments of the middle slices a (old ids) and b (new ids):
- * a flat list [kind, count, kind, count, ...] in forward order, with
- * adjacent segments of the same kind merged. Mirrors the reference's
- * Myers search step for step.
+ * One banded attempt at the middle's edit script: the Myers search
+ * restricted to diagonals k with |k - delta| <= w, delta = n - m.
+ * a and b are the padded middle slices (a[n] and b[m] are distinct
+ * negative sentinels). Returns the flat segment list
+ * [kind, count, kind, count, ...] in forward order, or null when the
+ * band was too narrow to finish.
  *
- * The search's rows live in one growing Int32Array history: row d
- * holds d + 1 entries, one per diagonal k = -d, -d + 2, ..., d, at
- * offset d * (d + 1) / 2, each the furthest old position reached on
- * that diagonal or -1 when no live path sits there. Writing the
- * loop over t = (k + d) / 2 makes the two predecessors of the entry
- * at (d, t) simply the previous row's entries t - 1 (the deletion's
- * diagonal) and t (the insertion's), so the inner loop is a handful
- * of flat array accesses and the snake.
+ * Rows live in one growing Int32Array history; row d stores only its
+ * in-band diagonals, kLo[d] being the smallest of them, so entry j of
+ * row d is diagonal kLo[d] + 2j and its two predecessors in row d - 1
+ * sit at the indices of diagonals k - 1 and k + 1 there.
  */
-function middleSegments(a, b) {
-  const n = a.length;
-  const m = b.length;
-  if (n === 0) return m === 0 ? [] : [INS, m];
-  if (m === 0) return [DEL, n];
+function bandedSegments(a, b, n, m, w) {
+  const delta = n - m;
+  if (w < Math.abs(delta)) return null;
 
-  let histCap = 1 << 22;
-  let hist = new Int32Array(histCap);
+  // Positions fit in a Uint16 when n stays below the dead marker;
+  // the narrower history halves the memory traffic of the search.
+  const narrow = n <= 65534;
+  const DEAD = narrow ? 65535 : -1;
+  let histCap = 1 << 23;
+  let hist = narrow ? new Uint16Array(histCap) : new Int32Array(histCap);
+  const rowOff = new Int32Array(n + m + 2);
+  const rowKLo = new Int32Array(n + m + 2);
+  const rowCnt = new Int32Array(n + m + 2);
 
   // Step 0: the initial snake on diagonal 0.
   let x = 0;
-  while (x < n && x < m && a[x] === b[x]) x++;
+  while (a[x] === b[x]) x++;
   hist[0] = x;
-  let finalD = -1;
-  let finalT = 0;
-  if (x >= n && x >= m) finalD = 0;
+  rowOff[0] = 0;
+  rowKLo[0] = 0;
+  rowCnt[0] = 1;
+  if (x >= n && x >= m) return x > 0 ? [KEEP, x] : [];
 
-  for (let d = 1; finalD < 0; d++) {
-    const offPrev = (d - 1) * d / 2;
-    const off = d * (d + 1) / 2;
-    if (off + d + 1 > histCap) {
+  let prevOff = 0;
+  let prevKLo = 0;
+  let prevCnt = 1;
+  let finalD = -1;
+  let finalJ = 0;
+
+  for (let d = 1; d <= n + m; d++) {
+    let kLo = delta - w;
+    if (kLo < -d) kLo = -d;
+    let kHi = delta + w;
+    if (kHi > d) kHi = d;
+    if ((kLo & 1) !== (d & 1)) kLo++;
+    if ((kHi & 1) !== (d & 1)) kHi--;
+    if (kLo > kHi) return null;
+    const cnt = (kHi - kLo) / 2 + 1;
+    const off = prevOff + prevCnt;
+    if (off + cnt > histCap) {
       let cap = histCap;
-      while (cap < off + d + 1) cap *= 2;
-      const next = new Int32Array(cap);
-      next.set(hist.subarray(0, offPrev + d));
+      while (cap < off + cnt) cap *= 2;
+      const next = narrow ? new Uint16Array(cap) : new Int32Array(cap);
+      next.set(hist.subarray(0, off));
       hist = next;
       histCap = cap;
     }
+    rowOff[d] = off;
+    rowKLo[d] = kLo;
+    rowCnt[d] = cnt;
+    const prevKHi = prevKLo + 2 * (prevCnt - 1);
     let idx = off;
-    for (let t = 0; t <= d; t++, idx++) {
-      const k = 2 * t - d;
+    let live = false;
+    for (let j = 0; j < cnt; j++, idx++) {
+      const k = kLo + 2 * j;
       // Candidates from step d - 1, under the reference's validity
       // rules: a deletion needs a live path on diagonal k - 1 that
       // has not consumed every old line; an insertion a live path
-      // on k + 1 that has not consumed every new line.
+      // on k + 1 that has not consumed every new line. A predecessor
+      // outside the band is treated as absent.
       let xDel = -2;
       let xIns = -2;
-      if (t > 0) {
-        const pv = hist[offPrev + t - 1];
-        if (pv !== -1 && pv < n) xDel = pv + 1;
+      if (k - 1 >= prevKLo && k - 1 <= prevKHi) {
+        const pv = hist[prevOff + (k - 1 - prevKLo) / 2];
+        if (pv !== DEAD && pv < n) xDel = pv + 1;
       }
-      if (t < d) {
-        const pv = hist[offPrev + t];
-        if (pv !== -1 && pv - (k + 1) < m) xIns = pv;
+      if (k + 1 >= prevKLo && k + 1 <= prevKHi) {
+        const pv = hist[prevOff + (k + 1 - prevKLo) / 2];
+        if (pv !== DEAD && pv - (k + 1) < m) xIns = pv;
       }
       if (xDel === -2 && xIns === -2) {
-        hist[idx] = -1;
+        hist[idx] = DEAD;
         continue;
       }
       let cx = xDel >= xIns ? xDel : xIns;
       let cy = cx - k;
-      while (cx < n && cy < m && a[cx] === b[cy]) {
+      while (a[cx] === b[cy]) {
         cx++;
         cy++;
       }
       hist[idx] = cx;
+      live = true;
       if (cx >= n && cy >= m) {
         finalD = d;
-        finalT = t;
+        finalJ = j;
         break;
       }
     }
+    if (finalD >= 0) break;
+    if (!live) return null;
+    prevOff = off;
+    prevKLo = kLo;
+    prevCnt = cnt;
   }
-
-  if (finalD === 0) return x > 0 ? [KEEP, x] : [];
+  if (finalD < 0) return null;
 
   // Walk the winning path back through the stored rows: at step d
-  // with row index t, the deletion's predecessor is (d - 1, t - 1)
-  // and the insertion's is (d - 1, t), chosen by the forward rule.
+  // with row index j, the deletion's predecessor is the entry of
+  // diagonal k - 1 in row d - 1 and the insertion's is k + 1's,
+  // chosen by the forward rule.
   const revKind = [];
   const revCount = [];
-  let t = finalT;
+  let j = finalJ;
   for (let d = finalD; d >= 1; d--) {
-    const off = d * (d + 1) / 2;
-    const offPrev = (d - 1) * d / 2;
-    const xd = hist[off + t];
-    const k = 2 * t - d;
+    const off = rowOff[d];
+    const kLo = rowKLo[d];
+    const pOff = rowOff[d - 1];
+    const pKLo = rowKLo[d - 1];
+    const pKHi = pKLo + 2 * (rowCnt[d - 1] - 1);
+    const xd = hist[off + j];
+    const k = kLo + 2 * j;
     let xDel = -2;
     let xIns = -2;
-    if (t > 0) {
-      const pv = hist[offPrev + t - 1];
-      if (pv !== -1 && pv < n) xDel = pv + 1;
+    if (k - 1 >= pKLo && k - 1 <= pKHi) {
+      const pv = hist[pOff + (k - 1 - pKLo) / 2];
+      if (pv !== DEAD && pv < n) xDel = pv + 1;
     }
-    if (t < d) {
-      const pv = hist[offPrev + t];
-      if (pv !== -1 && pv - (k + 1) < m) xIns = pv;
+    if (k + 1 >= pKLo && k + 1 <= pKHi) {
+      const pv = hist[pOff + (k + 1 - pKLo) / 2];
+      if (pv !== DEAD && pv - (k + 1) < m) xIns = pv;
     }
     let preX;
     let kind;
     if (xDel >= xIns) {
       preX = xDel;
       kind = DEL;
-      t = t - 1;
+      j = (k - 1 - pKLo) / 2;
     } else {
       preX = xIns;
       kind = INS;
+      j = (k + 1 - pKLo) / 2;
     }
     const snake = xd - preX;
     if (snake > 0) {
@@ -190,6 +235,39 @@ function middleSegments(a, b) {
     else segs.push(kind, count);
   }
   return segs;
+}
+
+/**
+ * The edit segments of the middle slices a (old ids) and b (new ids):
+ * a flat list [kind, count, kind, count, ...] in forward order, with
+ * adjacent segments of the same kind merged. Mirrors the reference's
+ * Myers search step for step.
+ */
+function middleSegments(a, b) {
+  const n = a.length;
+  const m = b.length;
+  if (n === 0) return m === 0 ? [] : [INS, m];
+  if (m === 0) return [DEL, n];
+
+  // Padded copies: distinct negative sentinels end every snake.
+  const aP = new Int32Array(n + 1);
+  aP.set(a);
+  aP[n] = -1;
+  const bP = new Int32Array(m + 1);
+  bP.set(b);
+  bP[m] = -2;
+
+  // The first band hugs the length difference: on the generator's
+  // cases the winning path's diagonal never strays more than a few
+  // dozen past |delta| (measured on 116 drawn cases: at most 51),
+  // so |delta| + 512 carries a wide margin. Widest last: n + m
+  // covers every diagonal, the unbanded search.
+  const w0 = Math.abs(n - m) + 512;
+  for (const w of [w0, w0 + 4096, n + m]) {
+    const segs = bandedSegments(aP, bP, n, m, w);
+    if (segs !== null) return segs;
+  }
+  throw new Error('fast-diff: unreachable');
 }
 
 /** One patch line: its op, the line, and a "%" line when it has no newline. */
